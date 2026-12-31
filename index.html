@@ -65,10 +65,9 @@ footer{border-radius:22px 22px 0 0;box-shadow:0 -4px 20px rgba(0,0,0,.09);paddin
 </footer>
 <script>
 const $=id=>document.getElementById(id),m=$('m'),list=$('list');
-// 时间常量：PREROLL 单句起播前的预卷；LOOK 字幕略提前于声音出现；PAUSE_MS 每句停的停顿；GAP 句间停顿阈值
+// PREROLL 单句起播前的预卷（防止吞句首音）；LOOK 字幕略早于声音亮起；PAUSE_MS 每句停的停顿；GAP 句间停顿阈值
 const PREROLL=.08,LOOK=.1,PAUSE_MS=800,GAP=.75,MAXD=11,MAXW=32;
-let db,sents=[],cur=-1,curPart=-2,les=null,timer=0,wait=0,waiting=false,count=0,touched=0,pending=null,saved=0,raf=0,opening=0;
-const converting=new Set();
+let db,sents=[],cur=-1,curPart=-2,les=null,eng=null,dur=0,timer=0,wait=0,waiting=false,count=0,touched=0,saved=0,raf=0,opening=0,actx=null,ka=null,elEng=null;
 const T=s=>s+(les&&les.off||0);
 const say=t=>$('msg').textContent=t;
 const sec=t=>t.replace(',','.').split(':').reduce((a,v)=>a*60+parseFloat(v),0);
@@ -104,24 +103,6 @@ async function decode(f){
   const b=new Uint8Array(await f.arrayBuffer());
   if(b[0]==255&&b[1]==254)return new TextDecoder('utf-16le').decode(b);
   try{return new TextDecoder('utf-8',{fatal:true}).decode(b)}catch(e){return new TextDecoder('gbk').decode(b)}
-}
-// ---------- 音频转 WAV：一次转换后存入 IndexedDB，使跳转定位精确（MP3 直接拖动常有偏差） ----------
-async function toWav(blob){
-  const AC=window.OfflineAudioContext||window.webkitOfflineAudioContext;
-  if(!AC||!/^audio\//i.test(blob.type)||blob.size>60e6)return blob;
-  try{
-    const ctx=new AC(1,1,22050);
-    const buf=await ctx.decodeAudioData(await blob.arrayBuffer());
-    if(!buf||!buf.length)return blob;
-    const n=buf.length,v=new DataView(new ArrayBuffer(44+n*2)),ch=[];
-    for(let i=0;i<buf.numberOfChannels;i++)ch.push(buf.getChannelData(i));
-    const str=(o,s)=>{for(let i=0;i<s.length;i++)v.setUint8(o+i,s.charCodeAt(i))};
-    str(0,'RIFF');v.setUint32(4,36+n*2,true);str(8,'WAVEfmt ');v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);
-    v.setUint32(24,buf.sampleRate,true);v.setUint32(28,buf.sampleRate*2,true);v.setUint16(32,2,true);v.setUint16(34,16,true);str(36,'data');v.setUint32(40,n*2,true);
-    const k=1/ch.length;
-    for(let i=0;i<n;i++){let x=0;for(const c of ch)x+=c[i];x*=k;v.setInt16(44+i*2,Math.max(-1,Math.min(1,x))*32767,true)}
-    return new Blob([v],{type:'audio/wav'});
-  }catch(e){return blob}
 }
 // ---------- 把零碎的 ASR 字幕条合并成完整句子 ----------
 const ABBR=/(?:^|[\s(])(?:mr|mrs|ms|dr|st|jr|sr|vs|etc|no|prof|mt|capt|col|gen|lt|sgt|approx)\.$|(?:^|\s)(?:[a-z]\.){2,}$/i;
@@ -176,25 +157,138 @@ function buildSentences(cs){
 const req=r=>new Promise((ok,no)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
 const store=mode=>db.transaction('l',mode).objectStore('l');
 // 进度单独存 localStorage：写入快，不必反复重写整段音频
-function save(){if(!les)return;const t=pending??m.currentTime;try{localStorage.setItem('p:'+les.n,JSON.stringify({t,d:les.d,stars:les.stars}));localStorage.setItem('last',les.n)}catch(e){}}
-// 每课只转换一次，结果存库；不阻塞播放，转换完成后下次打开生效
-async function prepare(x){
-  if(x.wav||!/^audio\//i.test(x.a.type)||(x.nw&&Date.now()-x.nw<864e5)||converting.has(x.n))return;
-  converting.add(x.n);
-  const av=x.av||0;
-  try{
-    if(m.paused&&(!les||les.n===x.n))say('正在优化音频（只需一次）…');
-    const out=await toWav(x.a);
-    const rec=await req(store('readonly').get(x.n));
-    if(rec&&(rec.av||0)===av){
-      if(out&&out!==x.a){rec.a=out;rec.wav=true;delete rec.nw}
-      else rec.nw=Date.now();
-      await req(store('readwrite').put(rec)).catch(()=>{});
-    }
-  }catch(e){}
-  converting.delete(x.n);
-  if(m.paused&&les&&les.n===x.n)say(`${sents.length} 句（已把零碎字幕合并成整句）`);
+function save(){if(!les||!eng)return;const t=eng.position;try{localStorage.setItem('p:'+les.n,JSON.stringify({t,d:les.d,stars:les.stars}));localStorage.setItem('last',les.n)}catch(e){}}
+// =====================================================================
+// 播放引擎（借鉴 Just Player / ExoPlayer：声音由 PCM 直接驱动，播放位置
+// 取自音频输出时钟，字幕、进度、切句全部由同一个时钟推导，不存在累积漂移）
+// =====================================================================
+function ensureCtx(){
+  if(actx)return actx;
+  const AC=window.AudioContext||window.webkitAudioContext;if(!AC)return null;
+  try{actx=new AC({sampleRate:22050})}catch(e){try{actx=new AC()}catch(e2){actx=null}}
+  // iOS 17+：声明为“媒体播放”会话，静音键开启时也能出声、锁屏后继续播放
+  try{if(actx&&navigator.audioSession)navigator.audioSession.type='playback'}catch(e){}
+  return actx;
 }
+function silentUri(){
+  const sr=8000,n=sr/2,b=new DataView(new ArrayBuffer(44+n*2));
+  const w=(o,s)=>{for(let i=0;i<s.length;i++)b.setUint8(o+i,s.charCodeAt(i))};
+  w(0,'RIFF');b.setUint32(4,36+n*2,true);w(8,'WAVEfmt ');b.setUint32(16,16,true);b.setUint16(20,1,true);b.setUint16(22,1,true);
+  b.setUint32(24,sr,true);b.setUint32(28,sr*2,true);b.setUint16(32,2,true);b.setUint16(34,16,true);w(36,'data');b.setUint32(40,n*2,true);
+  const u=new Uint8Array(b.buffer);let s='';for(let i=0;i<u.length;i++)s+=String.fromCharCode(u[i]);return 'data:audio/wav;base64,'+btoa(s);
+}
+// 老版本 iOS 上 Web Audio 会被静音键静音/后台暂停：周期性播放一个静音 <audio> 保持媒体会话活跃
+function keepOn(){try{if(!ka){ka=new Audio(silentUri());ka.loop=true;ka.setAttribute('playsinline','')}const p=ka.play();if(p&&p.catch)p.catch(()=>{})}catch(e){}}
+function keepOff(){try{ka&&ka.pause()}catch(e){}}
+
+// PCM 引擎：整个音频解码进内存，按采样偏移精确起播/停播/循环
+function makePcmEngine(){
+  const ctx=ensureCtx();if(!ctx)throw new Error('浏览器不支持 Web Audio');
+  const E={kind:'pcm',onend:null,duration:0};
+  let buf=null,node=null,pos=0,running=false,anchorCtx=0,anchorOff=0,rate=1,loopS=-1,loopE=-1,stopT=null;
+  // 此刻“耳朵听到的”上下文时间（扣除输出延迟），拿不到就用当前时间估算
+  function heard(){
+    const now=ctx.currentTime;
+    try{
+      const ts=ctx.getOutputTimestamp&&ctx.getOutputTimestamp();
+      if(ts&&ts.contextTime>0&&ts.performanceTime>0&&Math.abs(performance.now()-ts.performanceTime)<1500)return Math.min(now,ts.contextTime);
+    }catch(e){}
+    return now-Math.min(.3,ctx.outputLatency||ctx.baseLatency||0);
+  }
+  function kill(){
+    if(node){const n=node;node=null;n.onended=null;try{n.stop()}catch(e){}try{n.disconnect()}catch(e){}}
+    running=false;
+  }
+  function raw(){
+    if(!running)return pos;
+    const r=anchorOff+(heard()-anchorCtx)*rate;
+    return Math.max(anchorOff,Math.min(r,E.duration));
+  }
+  function start(off){
+    kill();
+    off=Math.max(0,Math.min(off,Math.max(0,E.duration-.001)));
+    const n=ctx.createBufferSource();n.buffer=buf;n.playbackRate.value=rate;n.connect(ctx.destination);
+    const looped=loopS>=0&&loopE>loopS+.05;
+    if(looped){n.loop=true;n.loopStart=Math.max(0,loopS);n.loopEnd=Math.min(E.duration,loopE)}
+    anchorOff=off;anchorCtx=ctx.currentTime+.015;
+    n.start(anchorCtx,off);
+    // 定时停播：由音频线程按采样时刻执行，误差为 0（不是 JS 轮询）；必须先 start 再 stop
+    if(!looped&&stopT!=null)n.stop(Math.max(anchorCtx,anchorCtx+(stopT-off)/rate));
+    n.onended=()=>{
+      if(node!==n)return;node=null;running=false;
+      if(looped)return;
+      if(stopT!=null){pos=stopT;stopT=null;E.onend&&E.onend('stop')}
+      else{pos=E.duration;keepOff();E.onend&&E.onend('end')}
+    };
+    node=n;running=true;pos=off;
+  }
+  E.load=async blob=>{
+    kill();buf=null;
+    const ab=await blob.arrayBuffer();
+    buf=await new Promise((ok,no)=>{let p;try{p=ctx.decodeAudioData(ab,ok,no)}catch(e){no(e)}if(p&&p.then)p.then(ok,no)});
+    if(!buf||!buf.length)throw new Error('音频为空');
+    E.duration=buf.duration;pos=0;loopS=loopE=-1;stopT=null;
+    return E.duration;
+  };
+  E.playFrom=async(off,cfg)=>{
+    if(!buf)return;
+    if(ctx.state!=='running'){try{await ctx.resume()}catch(e){}}
+    rate=cfg.rate||1;loopS=cfg.loopS??-1;loopE=cfg.loopE??-1;stopT=cfg.stopAt??null;
+    keepOn();start(off);
+  };
+  E.pause=()=>{if(running){pos=E.position;kill()}keepOff()};
+  E.seek=t=>{pos=Math.max(0,Math.min(t,E.duration));if(running)start(pos)};
+  E.resume=()=>{if(running){if(ctx.state!=='running')ctx.resume().catch(()=>{});keepOn()}};
+  E.dispose=()=>{kill();buf=null};
+  Object.defineProperty(E,'position',{get:()=>{
+    let r=raw();
+    if(node&&node.loop&&loopE>loopS+.05){const L=loopE-loopS;if(r>loopE)r=loopS+((r-loopS)%L)}
+    return Math.max(0,Math.min(r,E.duration));
+  }});
+  Object.defineProperty(E,'playing',{get:()=>running});
+  return E;
+}
+
+// 媒体元素引擎：仅用于真正的视频文件（音频一律走上面的 PCM 引擎）
+function getElEngine(){
+  if(elEng)return elEng;
+  const E={kind:'el',onend:null,duration:0};
+  let stopAt=null,timer=0,pendingOff=null;
+  const clearT=()=>{clearTimeout(timer);timer=0};
+  const arm=()=>{
+    clearT();if(stopAt==null||m.paused||m.ended)return;
+    const ms=(Math.min(stopAt,E.duration||m.duration)-m.currentTime)/(m.playbackRate||1)*1000;
+    timer=setTimeout(()=>{if(m.paused||m.ended)return;m.pause();E.onend&&E.onend('stop')},Math.max(0,ms));
+  };
+  m.addEventListener('timeupdate',()=>{if(stopAt!=null&&!m.paused)arm()});
+  m.addEventListener('ended',()=>{E.onend&&E.onend(stopAt!=null?'stop':'end')});
+  m.addEventListener('loadedmetadata',()=>{E.duration=m.duration;if(pendingOff!=null){m.currentTime=pendingOff;pendingOff=null}arm()});
+  m.addEventListener('seeked',()=>arm());
+  E.load=blob=>new Promise((ok,no)=>{
+    URL.revokeObjectURL(m.src);m.src=URL.createObjectURL(blob);m.style.display='block';m.load();
+    const to=setTimeout(()=>no(new Error('加载超时')),20000);
+    const done=()=>{clearTimeout(to);E.duration=m.duration;ok(m.duration)};
+    if(m.readyState>=1&&isFinite(m.duration)&&m.duration>0)return done();
+    m.addEventListener('loadedmetadata',done,{once:true});
+    m.addEventListener('error',()=>{clearTimeout(to);no(new Error('无法加载媒体'))},{once:true});
+  });
+  E.playFrom=(off,cfg)=>{
+    stopAt=cfg.stopAt??null;clearT();m.playbackRate=cfg.rate||1;
+    if(m.readyState>=1){pendingOff=null;try{m.currentTime=Math.max(0,off)}catch(e){}}
+    else pendingOff=off;
+    let p;try{p=m.play()}catch(e){}
+    arm();return p&&p.then?p:Promise.resolve();
+  };
+  E.pause=()=>{clearT();m.pause()};
+  E.seek=t=>{clearT();if(m.readyState>=1){pendingOff=null;m.currentTime=Math.max(0,t)}else pendingOff=t};
+  E.resume=()=>{};
+  E.dispose=()=>{clearT();m.pause();m.removeAttribute('src');m.load()};
+  Object.defineProperty(E,'position',{get:()=>m.currentTime||0});
+  Object.defineProperty(E,'playing',{get:()=>!m.paused&&!m.ended});
+  elEng=E;return E;
+}
+
+// ---------- 课程库 ----------
 async function library(){
   const keys=await req(store('readonly').getAllKeys());
   $('les').replaceChildren(new Option(keys.length?'选择课程':'还没有课程',''),...keys.sort((a,b)=>a.localeCompare(b,'zh',{numeric:true})).map(k=>new Option(k,k)));
@@ -209,14 +303,14 @@ async function importFiles(files){
   });
   for(const [n,v] of Object.entries(g)){
     const x=await req(store('readonly').get(n))||{n,stars:[],t:0,d:0,off:0};
-    if(v.a){x.a=v.a;x.wav=false;x.nw=0;x.av=Date.now()}
+    if(v.a)x.a=v.a;
     if(v.sub){x.sub=await decode(v.sub);x.type=v.sub.name}
-    if(x.a&&x.sub){await req(store('readwrite').put(x));await prepare(x);ok++}
+    if(x.a&&x.sub){await req(store('readwrite').put(x));ok++}
   }
   await library();say(`已导入 ${ok} 课`+(ok<Object.keys(g).length?'，其余缺音频或字幕':''));
 }
 async function open_(n){
-  const id=++opening;stop();save();les=null;sents=[];cur=-1;curPart=-2;list.textContent='';say('正在打开…');
+  const id=++opening;stop();save();if(eng&&eng.dispose)eng.dispose();eng=null;les=null;sents=[];cur=-1;curPart=-2;list.textContent='';say('正在打开…');
   const x=await req(store('readonly').get(n));if(!x||id!==opening)return;
   try{Object.assign(x,JSON.parse(localStorage.getItem('p:'+n)))}catch(e){}
   x.d=+x.d||0;x.off=x.d;
@@ -226,9 +320,6 @@ async function open_(n){
   // 旧版收藏按单条字幕起点保存：换算到它所属的句子，避免丢失
   x.stars=[...new Set((x.stars||[]).map(t=>{const se=sents.find(z=>t>=z.s-.06&&t<=z.e+.01);return se?se.s:null}).filter(v=>v!==null))];
   les=x;
-  if(!x.wav)prepare(x);
-  URL.revokeObjectURL(m.src);pending=Math.max(0,+x.t||0);m.src=URL.createObjectURL(x.a);m.load();
-  m.style.display=/^video\//i.test(x.a.type)?'block':'none';
   list.replaceChildren(...sents.map((se,i)=>{
     const p=document.createElement('p'),tx=document.createElement('span');
     se.parts.forEach((pt,k)=>{
@@ -240,12 +331,25 @@ async function open_(n){
     if(x.stars.includes(se.s))p.className='st';
     p.dataset.i=i;return p;
   }));
-  touched=0;cur=-1;mark(index(pending),true);
+  if(!/^video\//i.test(x.a.type))m.style.display='none';
+  const e=/^video\//i.test(x.a.type)?getElEngine():makePcmEngine();
+  e.onend=onEnd;
+  say('正在解码音频…');
+  let d;
+  try{d=await e.load(x.a)}catch(err){if(id!==opening)return;e.dispose&&e.dispose();say('音频解码失败：'+(err&&err.message||err));return}
+  if(id!==opening){e.dispose&&e.dispose();return}
+  eng=e;dur=d;$('bar').max=dur;
+  const p0=Math.max(0,Math.min(+x.t||0,Math.max(0,dur-.05)));
+  e.seek(p0);
+  touched=0;cur=-1;mark(index(p0),true);
   $('les').value=n;
-  say(`${sents.length} 句（已把 ${cs.length} 条零碎字幕合并成整句）`+(les.d?`，字幕偏移 ${les.d>0?'+':''}${les.d} 秒`:''));
-  save();
+  const f=s=>Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0'),end=sents[sents.length-1].e;
+  let info=`${sents.length} 句 · 音频 ${f(dur)}，字幕到 ${f(end)}`;
+  if(end>dur+3||end<dur*.8)info+='。两者时长差距大，请检查是否配错';
+  if(x.d)info+=`。字幕偏移 ${x.d>0?'+':''}${x.d} 秒`;
+  say(info);save();
 }
-// ---------- 播放时钟与高亮 ----------
+// ---------- 字幕高亮（全部由引擎的音频时钟推导） ----------
 function index(t){let lo=0,hi=sents.length-1;while(lo<hi){const k=(lo+hi+1)>>1;T(sents[k].s)<=t+LOOK?lo=k:hi=k-1}return lo}
 function mark(i,force){
   if(i===cur&&!force)return;
@@ -273,42 +377,57 @@ function activePart(se,t){
   if(k>=0&&t>T(se.parts[k].e)+.25)return -1;
   return k;
 }
+function ui(){
+  const p=!!(eng&&eng.playing);
+  document.body.classList.toggle('playing',p);
+  $('play').textContent=(p||waiting)?'暂停':'播放';
+}
+// 根据当前模式生成引擎配置：单句循环=无损循环点；每句停/3遍=精确停播点
+function playCfg(){
+  const se=sents[cur],mode=$('rep').value,c={rate:+$('rate').value};
+  if(se&&mode==='0'){c.loopS=Math.max(0,T(se.s));c.loopE=Math.min(dur,T(se.pe))}
+  else if(se&&(mode==='1'||mode==='3'))c.stopAt=T(se.pe);
+  return c;
+}
+function loop(){raf=requestAnimationFrame(()=>{raf=0;if(!eng||!eng.playing)return;tick();loop()})}
 function tick(){
-  if(!les||!sents.length||pending!==null||m.seeking)return;
-  const t=m.currentTime;
-  if(t>=0)$('bar').value=t;
+  if(!les||!sents.length||!eng)return;
+  const t=eng.position;
+  if(isFinite(t)&&t>=0)$('bar').value=t;
   if(Date.now()-saved>2000){saved=Date.now();save()}
   const mode=$('rep').value,only=list.classList.contains('only');
   if(mode==='c'&&!only){const i=index(t);if(i!==cur)mark(i)}
   if(cur<0||!sents[cur])return;
   const se=sents[cur];
   setPart(cur,activePart(se,t));
-  const p=list.children[cur];if(p)p.classList.toggle('after',t>T(se.e)+.15);
-  if(m.paused||waiting||m.ended)return;
-  const end=T(se.pe);
-  if(mode==='c'){
-    if(only&&t>end+.1&&!step(1)){m.pause();ui()}
-    return;
-  }
-  // 每句停 / 每句N遍 / 单句循环：整句播完才停，不会在句子中间断开
-  if(t<end)return;
-  m.pause();waiting=true;count++;ui();
+  const p=list.children[cur];if(p)p.classList.toggle('after',mode!=='0'&&t>T(se.e)+.15);
+  if(!eng.playing){ui();return}
+  if(mode==='c'&&only&&t>T(se.pe)+.1){if(!step(1)){eng.pause();ui()}}
+  if(eng.kind==='el'&&mode==='0'&&t>=T(se.pe)-.01)playFrom(T(se.s)-PREROLL);
+}
+// 引擎报告一句播完（定时停播触发）或整个音频播完
+function onEnd(reason){
+  if(reason!=='stop'){ui();save();return}
+  const mode=$('rep').value,se=sents[cur];
+  if(!se||(mode!=='1'&&mode!=='3')){ui();return}
+  waiting=true;count++;ui();
   const tok=++wait;
   timer=setTimeout(()=>{
     if(tok!==wait)return;waiting=false;
-    if(+mode===0||count<+mode){seek(T(se.s)-PREROLL);play()}
-    else if(!step(1))ui();
+    if(+mode===3&&count<3)playFrom(T(se.s)-PREROLL);
+    else if(!step(1)){eng&&eng.pause();ui()}
   },PAUSE_MS);
 }
-function ui(){document.body.classList.toggle('playing',!m.paused);$('play').textContent=(!m.paused||waiting)?'暂停':'播放'}
-function stop(){clearTimeout(timer);wait++;waiting=false;m.pause();ui()}
-function seek(t){t=Math.max(0,Math.min(t,isFinite(m.duration)&&m.duration>0?m.duration:1e9));if(m.readyState<1)pending=t;else m.currentTime=t}
-function play(){m.playbackRate=m.defaultPlaybackRate=+$('rate').value;m.play().then(()=>{if(!raf)loop()}).catch(()=>{say('播放失败，请再点一次。');ui()})}
-function loop(){raf=requestAnimationFrame(()=>{raf=0;if(m.paused)return;tick();loop()})}
+function stop(){clearTimeout(timer);wait++;waiting=false;eng&&eng.pause();ui()}
+function playFrom(off){
+  if(!eng)return;
+  eng.playFrom(off,playCfg()).then(()=>{ui();if(!raf)loop()}).catch(()=>{say('播放失败，请再点一次。');ui()});
+  ui();
+}
 function go(i){
-  if(!les||!sents[i])return;
+  if(!les||!sents[i]||!eng)return;
   clearTimeout(timer);wait++;waiting=false;count=0;touched=0;
-  seek(T(sents[i].s)-PREROLL);mark(i,true);play();save();
+  mark(i,true);playFrom(T(sents[i].s)-PREROLL);save();
 }
 function step(d){
   let i=cur+d;
@@ -316,50 +435,53 @@ function step(d){
   if(!sents[i])return false;
   go(i);return true;
 }
-m.onloadedmetadata=()=>{
-  $('bar').max=m.duration;
-  if(pending!==null){m.currentTime=Math.min(Math.max(0,pending),Math.max(0,m.duration-.05));pending=null}
-  if(!les||!sents.length)return;
-  const f=s=>Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0'),end=sents[sents.length-1].e,d=m.duration;
-  let t=`音频 ${f(d)}，字幕到 ${f(end)}`;
-  if(end>d+3||end<d*.8)t+='。两者时长差距大，请检查是否配错';
-  if(/mpeg|mp3/i.test(les.a.type))t+='。音频尚未优化，首次跳转可能略有偏差';
-  if(les.d)t+=`。字幕偏移 ${les.d>0?'+':''}${les.d} 秒`;
-  say(t);
-};
-m.onplay=()=>{ui();if(!raf)loop()};
-m.onpause=()=>{ui();save()};
-m.onseeked=()=>tick();
-m.ontimeupdate=()=>{if(document.hidden)tick()};
-m.onended=()=>ui();
 list.onclick=e=>{const p=e.target.closest('p');if(p&&les)go(+p.dataset.i)};
 list.addEventListener('touchmove',()=>touched=Date.now(),{passive:true});
 list.addEventListener('wheel',()=>touched=Date.now(),{passive:true});
 $('play').onclick=()=>{
-  if(!les)return say('请先选择课程。');
-  if(waiting||!m.paused)return stop();
+  if(!les||!eng)return say('请先选择课程。');
+  if(waiting||eng.playing)return stop();
   const mode=$('rep').value,se=sents[cur];
-  if(mode!=='c'&&se){const t=m.currentTime;if(t<T(se.s)-.05||t>=T(se.pe)-.02)seek(T(se.s)-PREROLL)}
-  count=0;wait++;waiting=false;play();
+  let from=eng.position;count=0;wait++;
+  if(se&&(mode==='1'||mode==='3')&&from>=T(se.pe)-.02)from=T(se.s)-PREROLL;
+  if(se&&mode==='0'&&(from<T(se.s)-.05||from>=T(se.pe)-.02))from=T(se.s)-PREROLL;
+  playFrom(from);
 };
 $('prev').onclick=()=>step(-1);$('next').onclick=()=>step(1);
 $('bar').oninput=()=>{
-  if(!les)return;clearTimeout(timer);wait++;waiting=false;count=0;touched=0;
-  const t=+$('bar').value;seek(t);if(!list.classList.contains('only'))mark(index(t));
+  if(!les||!eng)return;clearTimeout(timer);wait++;waiting=false;count=0;touched=0;
+  const t=+$('bar').value,only=list.classList.contains('only'),mode=$('rep').value;
+  if(!only&&mode!=='0')mark(index(t));
+  if(mode==='c'&&!only&&eng.playing)playFrom(t);
+  else{eng.pause();eng.seek(t);ui()}
 };
-$('rate').onchange=()=>{m.playbackRate=m.defaultPlaybackRate=+$('rate').value};
-$('rep').onchange=()=>{count=0;if(waiting){clearTimeout(timer);wait++;waiting=false;if($('rep').value!=='c'&&sents[cur])seek(T(sents[cur].s)-PREROLL);play()}ui()};
+$('rate').onchange=()=>{if(eng&&eng.playing)playFrom(eng.position);else ui()};
+$('rep').onchange=()=>{
+  count=0;
+  if(!eng)return ui();
+  const mode=$('rep').value,se=sents[cur];
+  if(waiting){
+    clearTimeout(timer);wait++;waiting=false;
+    let from=eng.position;if(se&&mode!=='c')from=T(se.s)-PREROLL;
+    playFrom(from);
+  }else if(eng.playing)playFrom(eng.position);
+  else ui();
+};
 $('fold').onclick=()=>$('fold').textContent=$('more').classList.toggle('closed')?'更多':'收起';
 $('hide').onclick=()=>$('hide').classList.toggle('on',list.classList.toggle('hide'));
 $('only').onclick=()=>{
   const on=list.classList.toggle('only');$('only').classList.toggle('on',on);
   if(on&&les&&sents[cur]&&!les.stars.includes(sents[cur].s)){
-    if(!m.paused){if(!step(1)){m.pause();ui()}}
+    if(eng&&eng.playing){if(!step(1)){eng.pause();ui()}}
     else{let i=cur;while(sents[i]&&!les.stars.includes(sents[i].s))i++;if(!sents[i])i=sents.findIndex(z=>les.stars.includes(z.s));if(i>=0)mark(i,true)}
   }
 };
 $('star').onclick=()=>{if(!les||!sents[cur])return;const s=sents[cur].s,on=list.children[cur].classList.toggle('st');les.stars=on?[...les.stars,s]:les.stars.filter(x=>x!==s);save()};
-function shift(v){if(!les)return;les.d=v?Math.round((les.d+v)*10)/10:0;les.off=les.d;save();tick();say(`字幕偏移 ${les.d>0?'+':''}${les.d} 秒`)}
+function shift(v){
+  if(!les||!eng)return;les.d=v?Math.round((les.d+v)*10)/10:0;les.off=les.d;save();
+  if(eng.playing)playFrom(eng.position);else tick();
+  say(`字幕偏移 ${les.d>0?'+':''}${les.d} 秒`);
+}
 $('early').onclick=()=>shift(-.2);$('late').onclick=()=>shift(.2);$('reset').onclick=()=>shift(0);
 $('les').onchange=()=>$('les').value&&open_($('les').value);
 $('af').onchange=async e=>{try{await importFiles(e.target.files)}catch(x){say('导入失败，可能是空间不足。')}e.target.value=''};
@@ -367,10 +489,17 @@ let sure=0;
 $('del').onclick=async()=>{
   if(!les)return;
   if(Date.now()-sure>3000){sure=Date.now();return say('3秒内再点一次“删除”确认。')}
-  stop();const n=les.n;les=null;sents=[];cur=-1;list.textContent='';m.removeAttribute('src');m.load();
+  stop();const n=les.n;if(eng&&eng.dispose)eng.dispose();eng=null;les=null;sents=[];cur=-1;list.textContent='';
   await req(store('readwrite').delete(n));try{localStorage.removeItem('p:'+n)}catch(e){}library();say('已删除');
 };
-addEventListener('pagehide',save);document.addEventListener('visibilitychange',()=>document.hidden&&save());
+addEventListener('pagehide',save);
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden)save();
+  else if(eng&&eng.resume){eng.resume();if(eng.playing)tick()}
+});
+addEventListener('focus',()=>{if(eng&&eng.resume)eng.resume()});
+// iOS 可能在来电/切后台后把音频上下文挂起：任意一次点按都尝试恢复
+document.addEventListener('pointerdown',()=>{if(actx&&eng&&eng.kind==='pcm'&&eng.playing&&actx.state!=='running'){actx.resume().catch(()=>{});eng.resume()}},true);
 (async()=>{
   try{
     const o=indexedDB.open('jingting',1);o.onupgradeneeded=()=>o.result.createObjectStore('l',{keyPath:'n'});
