@@ -181,11 +181,17 @@ function silentUri(){
 function keepOn(){try{if(!ka){ka=new Audio(silentUri());ka.loop=true;ka.setAttribute('playsinline','')}const p=ka.play();if(p&&p.catch)p.catch(()=>{})}catch(e){}}
 function keepOff(){try{ka&&ka.pause()}catch(e){}}
 
-// PCM 引擎：整个音频解码进内存，按采样偏移精确起播/停播/循环
-function makePcmEngine(){
+// PCM 流式引擎：按约 20 秒的窗口从原文件取字节解码，内存里只保留少量窗口
+// （整段一次性解码会让 20 多分钟的音频占用上百 MB 的 Float32，手机端内存不足直接崩溃）。
+// 思路同 Just Player / ExoPlayer：声音由 PCM 直接驱动，位置取自音频输出时钟；
+// 窗口按上下文时钟提前排程、边界无缝衔接，循环/句尾停播由音频线程按采样时刻执行。
+function makeStreamEngine(){
   const ctx=ensureCtx();if(!ctx)throw new Error('浏览器不支持 Web Audio');
   const E={kind:'pcm',onend:null,duration:0};
-  let buf=null,node=null,pos=0,running=false,anchorCtx=0,anchorOff=0,rate=1,loopS=-1,loopE=-1,stopT=null;
+  const AHEAD=8,CACHE_MAX=12;
+  let provider=null,winDur=20,winCount=0,gen=0,running=false,rate=1,loopS=-1,loopE=-1,stopT=null,looping=false;
+  let segs=[],cursorC=0,cursorM=0,pos=0,pumpBusy=false,pumpTimer=0;
+  const cache=new Map();
   // 此刻“耳朵听到的”上下文时间（扣除输出延迟），拿不到就用当前时间估算
   function heard(){
     const now=ctx.currentTime;
@@ -195,55 +201,165 @@ function makePcmEngine(){
     }catch(e){}
     return now-Math.min(.3,ctx.outputLatency||ctx.baseLatency||0);
   }
-  function kill(){
-    if(node){const n=node;node=null;n.onended=null;try{n.stop()}catch(e){}try{n.disconnect()}catch(e){}}
-    running=false;
+  function dec(ab){return new Promise((ok,no)=>{let p;try{p=ctx.decodeAudioData(ab,ok,no)}catch(e){no(e)}if(p&&p.then)p.then(ok,no)})}
+  function getWin(k){
+    if(k<0||k>=winCount)return Promise.resolve(null);
+    if(cache.has(k)){const b=cache.get(k);cache.delete(k);cache.set(k,b);return b}
+    const p=Promise.resolve().then(()=>provider(k)).then(b=>{
+      while(cache.size>CACHE_MAX){const old=cache.keys().next().value;cache.delete(old)}
+      return b;
+    });
+    cache.set(k,p);p.catch(()=>{if(cache.get(k)===p)cache.delete(k)});
+    return p;
   }
-  function raw(){
-    if(!running)return pos;
-    const r=anchorOff+(heard()-anchorCtx)*rate;
-    return Math.max(anchorOff,Math.min(r,E.duration));
+  function stopNow(){
+    gen++;running=false;clearTimeout(pumpTimer);pumpTimer=0;
+    for(const s of segs){s.node.onended=null;try{s.node.stop()}catch(e){}try{s.node.disconnect()}catch(e){}}
+    segs=[];
   }
-  function start(off){
-    kill();
-    off=Math.max(0,Math.min(off,Math.max(0,E.duration-.001)));
-    const n=ctx.createBufferSource();n.buffer=buf;n.playbackRate.value=rate;n.connect(ctx.destination);
-    const looped=loopS>=0&&loopE>loopS+.05;
-    if(looped){n.loop=true;n.loopStart=Math.max(0,loopS);n.loopEnd=Math.min(E.duration,loopE)}
-    anchorOff=off;anchorCtx=ctx.currentTime+.015;
-    n.start(anchorCtx,off);
-    // 定时停播：由音频线程按采样时刻执行，误差为 0（不是 JS 轮询）；必须先 start 再 stop
-    if(!looped&&stopT!=null)n.stop(Math.max(anchorCtx,anchorCtx+(stopT-off)/rate));
-    n.onended=()=>{
-      if(node!==n)return;node=null;running=false;
-      if(looped)return;
-      if(stopT!=null){pos=stopT;stopT=null;E.onend&&E.onend('stop')}
-      else{pos=E.duration;keepOff();E.onend&&E.onend('end')}
+  function finish(m,reason){
+    pos=m;
+    const last=segs[segs.length-1],my=gen;
+    if(last){
+      last.node.onended=()=>{
+        if(my!==gen||!running)return;
+        running=false;clearTimeout(pumpTimer);pos=m;if(reason==='end')keepOff();
+        E.onend&&E.onend(reason);
+      };
+    }else{running=false;clearTimeout(pumpTimer);if(reason==='end')keepOff();E.onend&&E.onend(reason)}
+  }
+  async function pump(){
+    if(pumpBusy||!running||!provider)return;
+    pumpBusy=true;const my=gen;
+    try{
+      while(running&&my===gen&&cursorC<ctx.currentTime+AHEAD){
+        if(looping&&loopE>loopS+.03&&cursorM>=loopE-.003){cursorM=loopS;continue}
+        if(stopT!=null&&cursorM>=stopT-.005){finish(stopT,'stop');break}
+        if(cursorM>=E.duration-.005){
+          if(looping&&loopE>loopS+.03){cursorM=loopS;continue}
+          finish(E.duration,'end');break;
+        }
+        const k=Math.floor(cursorM/winDur+.000001),winStart=k*winDur,winEnd=Math.min(E.duration,winStart+winDur);
+        let segEnd=winEnd;
+        if(stopT!=null)segEnd=Math.min(segEnd,stopT);
+        if(looping&&loopE>loopS+.03)segEnd=Math.min(segEnd,loopE);
+        let buf=null;
+        try{buf=await getWin(k)}catch(e){}
+        if(!running||my!==gen)return;
+        if(cursorC<ctx.currentTime+.01)cursorC=ctx.currentTime+.01;
+        const off=Math.max(0,cursorM-winStart);
+        const dur=buf?Math.min(segEnd-cursorM,buf.duration-off):0;
+        if(!buf||dur<=.005){
+          // 该窗口内可播内容已用尽：推进到本窗口末尾（进入下一个窗口）或下一个循环
+          if(looping&&cursorM>=loopE-.05){cursorM=loopS;continue}
+          if(winEnd<=cursorM+.001){
+            // 已到本窗口末端：还有下一个窗口就进入，否则才是整个音频结束
+            if(k+1<winCount){cursorM=Math.min(E.duration,(k+1)*winDur);continue}
+            if(looping){cursorM=Math.max(0,loopS);continue}
+            finish(E.duration,'end');break;
+          }
+          cursorM=winEnd;continue;
+        }
+        const n=ctx.createBufferSource();n.buffer=buf;n.playbackRate.value=rate;n.connect(ctx.destination);
+        n.start(cursorC,off,dur);
+        segs.push({c:cursorC,m:cursorM,d:dur,node:n});
+        cursorC+=dur/rate;cursorM+=dur;
+        // 预取接下来会用到的窗口，保证排到它之前已解码完成
+        const nk=Math.floor((cursorM+.0001)/winDur);
+        if(nk<winCount)getWin(nk).catch(()=>{});
+        while(segs.length>1&&segs[0].c+segs[0].d/rate<ctx.currentTime-1)segs.shift();
+      }
+      if(running&&my===gen){clearTimeout(pumpTimer);pumpTimer=setTimeout(pump,600)}
+    }finally{pumpBusy=false}
+  }
+  async function setupMp3(blob){
+    const ab=await blob.arrayBuffer(),u=new Uint8Array(ab);
+    let p=0;
+    if(u[0]===0x49&&u[1]===0x44&&u[2]===0x33){const sz=((u[6]&0x7f)<<21)|((u[7]&0x7f)<<14)|((u[8]&0x7f)<<7)|(u[9]&0x7f);p=10+sz+((u[5]&0x10)?10:0)}
+    const BR1=[0,32,40,48,56,64,80,96,112,128,160,192,224,256,320,0],BR2=[0,8,16,24,32,40,48,56,64,80,96,112,128,144,160,0],SR=[44100,48000,32000];
+    const frames=[];let sr=0,spf=0;
+    while(p+4<=u.length){
+      if(u[p]!==0xff||(u[p+1]&0xe0)!==0xe0){p++;continue}
+      const ver=(u[p+1]>>3)&3,layer=(u[p+1]>>1)&3;
+      if(ver===1||layer!==1){p++;continue}
+      const bi=(u[p+2]>>4)&15,si=(u[p+2]>>2)&3,pad=(u[p+2]>>1)&1;
+      if(!bi||bi===15||si===3){p++;continue}
+      const m1=ver===3,br=(m1?BR1[bi]:BR2[bi])*1000,s=SR[si]>>(m1?0:(ver===2?1:2));
+      const len=Math.floor((m1?144:72)*br/s)+pad;
+      if(len<24){p++;continue}
+      const q=p+len;
+      if(q+4<=u.length&&!(u[q]===0xff&&(u[q+1]&0xe0)===0xe0)){p++;continue}
+      if(!sr){sr=s;spf=m1?1152:576}
+      frames.push(p);p+=len;
+    }
+    if(frames.length<20||!sr)throw new Error('MP3 解析失败');
+    const FPW=Math.max(100,Math.round(20*sr/spf));
+    winDur=FPW*spf/sr;winCount=Math.ceil(frames.length/FPW);
+    E.duration=frames.length*spf/sr;
+    provider=async k=>{
+      const i0=k*FPW,i1=Math.min((k+1)*FPW,frames.length);
+      const a=frames[i0],b=i1<frames.length?frames[i1]:ab.byteLength;
+      return dec(ab.slice(a,b));
     };
-    node=n;running=true;pos=off;
+  }
+  async function setupWav(blob){
+    const hb=await blob.slice(0,Math.min(blob.size,65536)).arrayBuffer(),dv=new DataView(hb);
+    let p=12,fmt=null,dataOff=-1,dataLen=0;
+    while(p+8<=hb.byteLength){
+      const id=String.fromCharCode(dv.getUint8(p),dv.getUint8(p+1),dv.getUint8(p+2),dv.getUint8(p+3)),sz=dv.getUint32(p+4,true);
+      if(id==='fmt ')fmt={format:dv.getUint16(p+8,true),ch:dv.getUint16(p+10,true),sr:dv.getUint32(p+12,true),bits:dv.getUint16(p+22,true)};
+      else if(id==='data'){dataOff=p+8;dataLen=Math.max(0,Math.min(sz,blob.size-dataOff));break}
+      p+=8+sz+(sz&1);
+    }
+    if(!fmt||fmt.format!==1||fmt.bits!==16||dataOff<0||!fmt.sr||!fmt.ch)throw new Error('WAV 格式不支持');
+    const ch=fmt.ch,sr=fmt.sr,total=Math.floor(dataLen/2/ch);
+    const FPW=Math.max(1000,Math.round(20*sr));
+    winDur=FPW/sr;winCount=Math.ceil(total/FPW);
+    E.duration=total/sr;
+    provider=async k=>{
+      const i0=k*FPW,n=Math.min(FPW,total-i0);
+      const ab=await blob.slice(dataOff+i0*ch*2,dataOff+(i0+n)*ch*2).arrayBuffer();
+      const i16=new Int16Array(ab),buf=ctx.createBuffer(ch,n,sr);
+      for(let c=0;c<ch;c++){const f=new Float32Array(n);for(let i=0;i<n;i++)f[i]=i16[i*ch+c]/32768;buf.copyToChannel(f,c)}
+      return buf;
+    };
   }
   E.load=async blob=>{
-    kill();buf=null;
-    const ab=await blob.arrayBuffer();
-    buf=await new Promise((ok,no)=>{let p;try{p=ctx.decodeAudioData(ab,ok,no)}catch(e){no(e)}if(p&&p.then)p.then(ok,no)});
-    if(!buf||!buf.length)throw new Error('音频为空');
-    E.duration=buf.duration;pos=0;loopS=loopE=-1;stopT=null;
+    stopNow();cache.clear();provider=null;
+    const head=new Uint8Array(await blob.slice(0,64).arrayBuffer());
+    if(head[0]===0x52&&head[1]===0x49&&head[2]===0x46&&head[3]===0x46)await setupWav(blob);
+    else if(head[0]===0x49&&head[1]===0x44&&head[2]===0x33||head[0]===0xff&&(head[1]&0xe0)===0xe0||/mpeg|mp3/i.test(blob.type||''))await setupMp3(blob);
+    else throw new Error('不支持的音频格式');
     return E.duration;
   };
   E.playFrom=async(off,cfg)=>{
-    if(!buf)return;
+    if(!provider)return;
+    stopNow();const my=gen;
     if(ctx.state!=='running'){try{await ctx.resume()}catch(e){}}
-    rate=cfg.rate||1;loopS=cfg.loopS??-1;loopE=cfg.loopE??-1;stopT=cfg.stopAt??null;
-    keepOn();start(off);
+    if(my!==gen)return;
+    rate=cfg.rate||1;
+    looping=cfg.loopS!=null&&cfg.loopE!=null&&cfg.loopE>cfg.loopS+.03;
+    loopS=looping?Math.max(0,cfg.loopS):-1;loopE=looping?Math.min(E.duration,cfg.loopE):-1;
+    stopT=looping?null:(cfg.stopAt??null);
+    off=Math.max(0,Math.min(off,E.duration-.001));
+    pos=off;
+    try{await getWin(Math.floor(off/winDur+.000001))}catch(e){}
+    if(my!==gen)return;
+    keepOn();
+    cursorC=ctx.currentTime+.04;cursorM=off;running=true;
+    pump();
   };
-  E.pause=()=>{if(running){pos=E.position;kill()}keepOff()};
-  E.seek=t=>{pos=Math.max(0,Math.min(t,E.duration));if(running)start(pos)};
-  E.resume=()=>{if(running){if(ctx.state!=='running')ctx.resume().catch(()=>{});keepOn()}};
-  E.dispose=()=>{kill();buf=null};
+  E.pause=()=>{if(running)pos=E.position;stopNow();keepOff()};
+  E.seek=t=>{pos=Math.max(0,Math.min(t,E.duration))};
+  E.resume=()=>{if(running){if(ctx.state!=='running')ctx.resume().catch(()=>{});keepOn();pump()}};
+  E.dispose=()=>{stopNow();cache.clear();provider=null;E.duration=0};
+  E.pump=pump;
   Object.defineProperty(E,'position',{get:()=>{
-    let r=raw();
-    if(node&&node.loop&&loopE>loopS+.05){const L=loopE-loopS;if(r>loopE)r=loopS+((r-loopS)%L)}
-    return Math.max(0,Math.min(r,E.duration));
+    if(!running||!segs.length)return pos;
+    const h=heard();let s=segs[0];
+    for(let i=segs.length-1;i>=0;i--)if(segs[i].c<=h){s=segs[i];break}
+    if(h<s.c)return s.m;
+    return Math.max(0,Math.min(s.m+(h-s.c)*rate,s.m+s.d,E.duration));
   }});
   Object.defineProperty(E,'playing',{get:()=>running});
   return E;
@@ -331,12 +447,15 @@ async function open_(n){
     if(x.stars.includes(se.s))p.className='st';
     p.dataset.i=i;return p;
   }));
-  if(!/^video\//i.test(x.a.type))m.style.display='none';
-  const e=/^video\//i.test(x.a.type)?getElEngine():makePcmEngine();
+  const isVid=/^video\//i.test(x.a.type);
+  if(!isVid)m.style.display='none';
+  let e=null,d;
+  if(isVid)e=getElEngine();
+  else{e=makeStreamEngine();try{d=await e.load(x.a)}catch(err){e.dispose();e=null}}
+  // 罕见格式/解析失败时退回媒体元素播放
+  if(!e){e=getElEngine();say('正在打开…')}
   e.onend=onEnd;
-  say('正在解码音频…');
-  let d;
-  try{d=await e.load(x.a)}catch(err){if(id!==opening)return;e.dispose&&e.dispose();say('音频解码失败：'+(err&&err.message||err));return}
+  if(d==null){try{d=await e.load(x.a)}catch(err){if(id!==opening)return;e.dispose&&e.dispose();say('无法加载媒体：'+(err&&err.message||err));return}}
   if(id!==opening){e.dispose&&e.dispose();return}
   eng=e;dur=d;$('bar').max=dur;
   const p0=Math.max(0,Math.min(+x.t||0,Math.max(0,dur-.05)));
@@ -401,6 +520,7 @@ function tick(){
   const se=sents[cur];
   setPart(cur,activePart(se,t));
   const p=list.children[cur];if(p)p.classList.toggle('after',mode!=='0'&&t>T(se.e)+.15);
+  if(eng.pump)eng.pump();
   if(!eng.playing){ui();return}
   if(mode==='c'&&only&&t>T(se.pe)+.1){if(!step(1)){eng.pause();ui()}}
   if(eng.kind==='el'&&mode==='0'&&t>=T(se.pe)-.01)playFrom(T(se.s)-PREROLL);
@@ -443,6 +563,7 @@ $('play').onclick=()=>{
   if(waiting||eng.playing)return stop();
   const mode=$('rep').value,se=sents[cur];
   let from=eng.position;count=0;wait++;
+  if(mode==='c'&&from>=dur-.05)from=0;
   if(se&&(mode==='1'||mode==='3')&&from>=T(se.pe)-.02)from=T(se.s)-PREROLL;
   if(se&&mode==='0'&&(from<T(se.s)-.05||from>=T(se.pe)-.02))from=T(se.s)-PREROLL;
   playFrom(from);
