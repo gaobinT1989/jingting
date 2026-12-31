@@ -33,10 +33,24 @@ small{display:block;font-size:13px}
 video{width:100%;max-height:28vh;display:none}
 input[type=file]{display:none}
 input[type=range]{width:100%}
+body{background:linear-gradient(165deg,var(--hot),var(--bg) 38%)}
+button,select,.imp{background:transparent;border-radius:19px;transition:transform .15s,background .25s}
+button:active,.imp:active{transform:scale(.93)}
+#play{border-radius:26px;height:48px;box-shadow:0 4px 14px rgba(11,114,133,.35)}
+#list p{font-size:17px;padding:7px 10px;border-radius:12px;transition:color .35s,background .35s,transform .35s;transform-origin:left}
+#list p.cur{transform:scale(1.03);font-weight:600}
+#eq{display:flex;justify-content:center;align-items:flex-end;gap:4px;height:22px;margin:2px}
+#eq i{width:4px;height:100%;border-radius:2px;background:var(--acc);transform:scaleY(.2);transform-origin:bottom;transition:transform .3s}
+.playing #eq i{animation:eq .9s ease-in-out infinite alternate}
+#eq i:nth-child(2n){animation-delay:-.5s}#eq i:nth-child(3n){animation-delay:-.25s}
+@keyframes eq{from{transform:scaleY(.2)}to{transform:scaleY(1)}}
+footer{border-radius:22px 22px 0 0;box-shadow:0 -4px 20px rgba(0,0,0,.09);padding-top:6px}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>
 </head>
 <body>
 <div class="row"><select id="les" aria-label="课程"></select><label class="imp s">导入<input type="file" id="af" multiple></label><button class="s" id="del">删除</button></div>
+<div id="eq"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
 <p id="msg">导入同名的音频和字幕，例如 ep01.mp3 和 ep01.srt。</p>
 <video id="m" playsinline preload="auto"></video>
 <div id="list"></div>
@@ -45,7 +59,7 @@ input[type=range]{width:100%}
 <div class="row"><button id="prev">上一句</button><button id="play" class="on">播放</button><button id="next">下一句</button><button class="s" id="fold">更多</button></div>
 <div id="more" class="closed">
 <div class="row"><select id="rep"><option value="c">连续</option><option value="1">每句停</option><option value="3">每句3遍</option><option value="0">单句循环</option></select><select id="rate"><option value="0.6">0.6x</option><option value="0.75">0.75x</option><option value="0.9">0.9x</option><option value="1" selected>1x</option><option value="1.25">1.25x</option></select><button id="star">收藏本句</button></div>
-<div class="row"><button id="hide">隐藏字幕</button><button id="only">只看难句</button><button id="cal">校准</button><button id="reset">清除校准</button></div>
+<div class="row"><button id="hide">隐藏字幕</button><button id="only">只看难句</button><button id="early">提前</button><button id="late">延后</button><button id="reset">归零</button></div>
 </div>
 </footer>
 <script>
@@ -82,7 +96,7 @@ async function decode(f){
   try{return new TextDecoder('utf-8',{fatal:true}).decode(b)}catch(e){return new TextDecoder('gbk').decode(b)}
 }
 async function toWav(blob){
-  if(!/audio/.test(blob.type)||blob.size>30e6)return blob;
+  if(!/audio/.test(blob.type)||blob.size>60e6)return blob;
   try{
     const buf=await new OfflineAudioContext(1,1,22050).decodeAudioData(await blob.arrayBuffer());
     const n=buf.length,v=new DataView(new ArrayBuffer(44+n*2)),ch=[...Array(buf.numberOfChannels)].map((_,i)=>buf.getChannelData(i));
@@ -93,28 +107,15 @@ async function toWav(blob){
     return new Blob([v],{type:'audio/wav'});
   }catch(e){return blob}
 }
-// 长句切成短行（最多约14词），时间按字符数估算
+// 时间戳原样使用，只分离中英文
 function lines(raw){
-  const out=[];
-  raw.forEach(c=>{
-    const L=c.t.split('\n'),zh=L.filter(l=>/[\u4e00-\u9fff]/.test(l)).join(' '),en=L.filter(l=>!/[\u4e00-\u9fff]/.test(l)).join(' ').trim();
-    const seg=[];
-    (en.match(/.+?(?:[.?!,;:]["'”’)]?(?=\s|$)|$)/g)||['']).forEach(x=>{
-      const w=x.trim().split(/\s+/),n=Math.ceil(w.length/14),size=Math.ceil(w.length/n);
-      for(let i=0;i<w.length;i+=size){
-        const y=w.slice(i,i+size).join(' '),j=seg.length-1;
-        if(j>=0&&!/[.?!]["'”’)]?$/.test(seg[j])&&(seg[j]+' '+y).split(' ').length<=14)seg[j]+=' '+y;else seg.push(y);
-      }
-    });
-    const total=seg.join('').length||1;let t=c.s;
-    seg.forEach((x,i)=>{const e=t+(c.e-c.s)*(seg.length==1?1:x.length/total);out.push({s:t,e,en:x,zh:i?'':zh});t=e});
-  });
-  return out;
+  return raw.map(c=>{const L=c.t.split('\n'),zh=/[\u4e00-\u9fff]/;
+    return {s:c.s,e:c.e,en:L.filter(l=>!zh.test(l)).join(' '),zh:L.filter(l=>zh.test(l)).join(' ')}});
 }
 const req=r=>new Promise((ok,no)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
 const store=mode=>db.transaction('l',mode).objectStore('l');
 // 进度单独存 localStorage：写入快，不必反复重写整段音频
-function save(){if(!les)return;const t=pending??m.currentTime;try{localStorage.setItem('p:'+les.n,JSON.stringify({t,off:les.off,k:les.k||1,stars:les.stars}));localStorage.setItem('last',les.n)}catch(e){}}
+function save(){if(!les)return;const t=pending??m.currentTime;try{localStorage.setItem('p:'+les.n,JSON.stringify({t,d:les.d,stars:les.stars}));localStorage.setItem('last',les.n)}catch(e){}}
 // 每课只转换一次，结果存库
 async function prepare(x){
   if(x.wav||!/audio/.test(x.a.type))return;
@@ -144,7 +145,7 @@ async function open_(n){
   const x=await req(store('readonly').get(n));if(!x||id!==opening)return;
   await prepare(x);if(id!==opening)return;
   try{Object.assign(x,JSON.parse(localStorage.getItem('p:'+n)))}catch(e){}
-  les=x;cues=lines(parse(x.sub,x.type));cal=null;calAt=null;
+  x.k=1;x.d=x.d||0;x.off=x.d;les=x;cues=lines(parse(x.sub,x.type));
   URL.revokeObjectURL(m.src);pending=x.t||0;m.src=URL.createObjectURL(x.a);m.load();
   m.style.display=/video/.test(x.a.type)?'block':'none';
   list.replaceChildren(...cues.map((c,i)=>{
@@ -161,7 +162,7 @@ function mark(i){
   const p=list.children[i];if(!p)return;p.classList.add('cur');
   if(Date.now()-touched>4000)list.scrollTo({top:p.offsetTop-list.offsetTop-list.clientHeight*0.35,behavior:'smooth'});
 }
-function ui(){$('play').textContent=(!m.paused||waiting)?'暂停':'播放'}
+function ui(){document.body.classList.toggle('playing',!m.paused);$('play').textContent=(!m.paused||waiting)?'暂停':'播放'}
 function stop(){clearTimeout(timer);waiting=false;m.pause();ui()}
 function play(){m.playbackRate=+$('rate').value;m.play().catch(()=>{say('播放失败，请再点一次。');ui()})}
 function seek(t){t=Math.max(0,t);if(m.readyState<1)pending=t;else m.currentTime=t}
@@ -170,7 +171,13 @@ function go(i){
   clearTimeout(timer);waiting=false;count=0;touched=0;mark(i);seek(T(cues[i].s)-0.05);play();save();
 }
 function step(d){let i=cur+d;if(list.classList.contains('only'))while(cues[i]&&!les.stars.includes(cues[i].s))i+=d;go(i)}
-m.onloadedmetadata=()=>{$('bar').max=m.duration;if(pending!==null){m.currentTime=pending;$('bar').value=pending;pending=null}};
+m.onloadedmetadata=()=>{$('bar').max=m.duration;if(pending!==null){m.currentTime=pending;$('bar').value=pending;pending=null}
+  if(!les||!cues.length)return;
+  const f=s=>Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0'),end=cues[cues.length-1].e,d=m.duration;
+  let t=`音频 ${f(d)}，字幕到 ${f(end)}`;
+  if(end>d+3||end<d*0.8)t+='。两者时长差距大，请检查是否配错';
+  if(/mpeg|mp3/.test(les.a.type))t+='。MP3 未转换，跳转可能偏移';
+  say(t)};
 m.onplay=m.onpause=()=>{ui();if(m.paused)save()};
 setInterval(()=>{
   if(!les||m.paused||waiting||pending!==null||m.seeking||!cues[cur])return;
@@ -184,14 +191,9 @@ setInterval(()=>{
   if(t<T(c.e)&&!m.ended)return;
   m.pause();waiting=true;count++;ui();
   timer=setTimeout(()=>{waiting=false;if(+mode===0||count<+mode){seek(T(c.s)-0.05);play()}else step(1)},800);
-},80);
+},50);
 list.onclick=e=>{
-  const p=e.target.closest('p');if(!p||!les)return;const c=cues[p.dataset.i];
-  if(calAt===null)return go(+p.dataset.i);
-  const at=calAt;calAt=null;$('cal').textContent='校准';
-  let k=les.k||1;
-  if(cal&&Math.abs(c.s-cal.s)>60){const r=(at-cal.at)/(c.s-cal.s);if(r>0.9&&r<1.1)k=r}
-  les.k=k;les.off=at-c.s*k;cal={s:c.s,at};mark(+p.dataset.i);save();say(`已校准，偏移 ${les.off.toFixed(1)} 秒`);
+  const p=e.target.closest('p');if(p&&les)go(+p.dataset.i);
 };
 list.addEventListener('touchmove',()=>touched=Date.now(),{passive:true});
 $('play').onclick=()=>{if(!les)return say('请先选择课程。');if(waiting||!m.paused)stop();else{if($('rep').value!=='c')seek(T(cues[cur].s)-0.05);count=0;play()}};
@@ -203,8 +205,8 @@ $('fold').onclick=()=>$('fold').textContent=$('more').classList.toggle('closed')
 $('hide').onclick=()=>$('hide').classList.toggle('on',list.classList.toggle('hide'));
 $('only').onclick=()=>$('only').classList.toggle('on',list.classList.toggle('only'));
 $('star').onclick=()=>{if(!les||!cues[cur])return;const s=cues[cur].s,on=list.children[cur].classList.toggle('st');les.stars=on?[...les.stars,s]:les.stars.filter(x=>x!==s);save()};
-$('cal').onclick=()=>{if(!les)return;if(calAt!==null){calAt=null;$('cal').textContent='校准';return}calAt=Math.max(0,m.currentTime-0.25);stop();touched=Date.now();$('cal').textContent='点那一句'};
-$('reset').onclick=()=>{if(!les)return;les.k=1;les.off=0;cal=null;save();say('已清除校准')};
+function shift(v){if(!les)return;les.d=v?Math.round((les.d+v)*10)/10:0;les.off=les.d;save();mark(index(m.currentTime));say(`字幕偏移 ${les.d} 秒`)}
+$('early').onclick=()=>shift(-0.5);$('late').onclick=()=>shift(0.5);$('reset').onclick=()=>shift(0);
 $('les').onchange=()=>$('les').value&&open_($('les').value);
 $('af').onchange=async e=>{try{await importFiles(e.target.files)}catch(x){say('导入失败，可能是空间不足。')}e.target.value=''};
 let sure=0;
